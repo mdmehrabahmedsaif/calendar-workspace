@@ -1,0 +1,23 @@
+JHF — Latest Android project package
+
+App label: Calendar
+Package ID: com.aistudio.tradedesk.kqzmpw
+Version: 1.6 (versionCode 7)
+
+Telegram schedule:
+- Telegram is available for exactly 3 minutes at every :00 and :30 from 05:00 through 22:00, including the 22:00–22:03 window.
+- Telegram is blocked at all other times, including 22:03–05:00.
+- Access windows follow local device time and fixed clock boundaries; opening Telegram late within a window does not extend its end time.
+
+All other app features and the two-row site bar are unchanged.
+
+Contents:
+- Full Android Studio project source, resources, and tests
+- JHF.apk: the built, signature-verified version 1.6 debug APK
+- debug.keystore: the debug key used to sign JHF.apk, so future debug builds can use the same signing identity
+- Gradle wrapper scripts for Gradle 9.3.1
+
+Build command (JDK 21 recommended):
+  ./gradlew :app:assembleDebug
+
+The included keystore is for debug/testing only. It is not a Play Store release/upload key. Do not use it for a production release.

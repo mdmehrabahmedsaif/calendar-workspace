@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">Calendar</string>
+    <string name="tab_home">Home</string>
+    <string name="tab_reload">Reload</string>
+    <string name="blocked_domain_notice">Blocked: Only allowed sites &amp; Google Login work</string>
+    <string name="action_close_popup">Close Sign-In</string>
+    <string name="action_desktop_mode">Desktop</string>
+    <string name="action_mobile_mode">Mobile</string>
+    <string name="lock_title">Enter Passcode</string>
+    <string name="lock_subtitle">Protected Workspace</string>
+    <string name="home_header_title">Workspace</string>
+    <string name="home_header_subtitle">Tap any site to open • Active tabs stay live</string>
+</resources>

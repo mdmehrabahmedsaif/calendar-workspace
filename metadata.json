@@ -1,0 +1,6 @@
+{
+  "name": "Calendar",
+  "description": "Isolated 22-site workspace browser with Google Sign-In, dynamic time-based app lock, and usage schedules.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
