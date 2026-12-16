@@ -61,6 +61,7 @@ class DomainPolicyTest {
   @Test
   fun eachSiteAllowsOwnDomainAndGoogleSignInOnly() {
     assertTrue(DomainPolicy.isUrlAllowed("https://grok.com/", SiteFamily.GROK))
+    assertTrue(DomainPolicy.isUrlAllowed("https://auth.grokusercontent.com/callback", SiteFamily.GROK))
     assertTrue(DomainPolicy.isUrlAllowed("https://claude.ai/chats", SiteFamily.CLAUDE))
     assertTrue(DomainPolicy.isUrlAllowed("https://chatgpt.com/", SiteFamily.CHATGPT))
     assertTrue(DomainPolicy.isUrlAllowed("https://lmarena.ai/", SiteFamily.ARENA))
@@ -83,6 +84,9 @@ class DomainPolicyTest {
     assertTrue(DomainPolicy.isUrlAllowed("https://scontent.xx.fbcdn.net/v/photo.jpg", SiteFamily.FACEBOOK))
     assertTrue(DomainPolicy.isUrlAllowed("https://files.oaiusercontent.com/file-abc", SiteFamily.CHATGPT))
     assertTrue(DomainPolicy.isUrlAllowed("https://lh3.googleusercontent.com/img", SiteFamily.GEMINI))
+    assertTrue(
+      DomainPolicy.isUrlAllowed("https://contribution.usercontent.google.com/download", SiteFamily.GEMINI)
+    )
     assertTrue(DomainPolicy.isUrlAllowed("https://mail.google.com/", SiteFamily.GMAIL))
 
     // Google Sign-In & consent/verification allowed in every profile
@@ -149,5 +153,143 @@ class DomainPolicyTest {
     assertFalse(DomainPolicy.isUrlAllowed("https://my.xm.com/", SiteFamily.EXNESS))
     assertFalse(DomainPolicy.isUrlAllowed("https://pocketoption.com/", SiteFamily.EXNESS))
     assertFalse(DomainPolicy.isUrlAllowed("intent://open", SiteFamily.YOUTUBE))
+  }
+
+  @Test
+  fun universalDownloadDetectorAllowsFilesMediaAndBlocksHtmlWebpages() {
+    assertTrue(
+      DomainPolicy.isDownloadableResponse(
+        contentDisposition = "attachment; filename=\"report.pdf\"",
+        contentType = null,
+        url = "https://cdn.example.com/export?id=99",
+      )
+    )
+    assertTrue(
+      DomainPolicy.isDownloadableResponse(
+        contentDisposition = null,
+        contentType = "image/png",
+        url = "https://cdn.unknown-site.io/asset/123",
+      )
+    )
+    assertTrue(
+      DomainPolicy.isDownloadableResponse(
+        contentDisposition = null,
+        contentType = "video/mp4",
+        url = "https://media.future-site.com/clip",
+      )
+    )
+    assertTrue(
+      DomainPolicy.isDownloadableResponse(
+        contentDisposition = null,
+        contentType = "application/pdf",
+        url = "https://s3.amazonaws.com/bucket/doc",
+      )
+    )
+    assertTrue(
+      DomainPolicy.isDownloadableResponse(
+        contentDisposition = null,
+        contentType = "",
+        url = "https://cdn.future-site.com/files/archive.zip",
+      )
+    )
+
+    // External HTML webpages MUST be blocked, never treated as downloads
+    assertFalse(
+      DomainPolicy.isDownloadableResponse(
+        contentDisposition = null,
+        contentType = "text/html; charset=utf-8",
+        url = "https://en.wikipedia.org/wiki/Android",
+      )
+    )
+    assertFalse(
+      DomainPolicy.isDownloadableResponse(
+        contentDisposition = null,
+        contentType = "application/xhtml+xml",
+        url = "https://example.com/page",
+      )
+    )
+    assertFalse(
+      DomainPolicy.isDownloadableResponse(
+        contentDisposition = null,
+        contentType = null,
+        url = "https://example.com/article",
+      )
+    )
+  }
+
+  @Test
+  fun messengerAllowsFacebookLoginOnlyBeforeAuthenticationThenBlocksAllFacebook() {
+    assertFalse(DomainPolicy.hasAuthenticatedMessengerCookie(null))
+    assertFalse(DomainPolicy.hasAuthenticatedMessengerCookie("datr=abc; sb=xyz"))
+    assertFalse(DomainPolicy.hasAuthenticatedMessengerCookie("datr=abc; c_user=0"))
+    assertTrue(DomainPolicy.hasAuthenticatedMessengerCookie("datr=abc; c_user=1000123456; xs=tok"))
+
+    // Before Messenger login: only Facebook auth/login/checkpoint/oauth paths are allowed
+    assertTrue(
+      DomainPolicy.isUrlAllowed(
+        "https://www.facebook.com/login/?next=https%3A%2F%2Fwww.messenger.com%2F",
+        SiteFamily.MESSENGER,
+        allowMessengerFacebookLogin = true,
+      )
+    )
+    assertTrue(
+      DomainPolicy.isUrlAllowed(
+        "https://m.facebook.com/login.php",
+        SiteFamily.MESSENGER,
+        allowMessengerFacebookLogin = true,
+      )
+    )
+    assertTrue(
+      DomainPolicy.isUrlAllowed(
+        "https://www.facebook.com/v18.0/dialog/oauth?client_id=1",
+        SiteFamily.MESSENGER,
+        allowMessengerFacebookLogin = true,
+      )
+    )
+    assertTrue(
+      DomainPolicy.isUrlAllowed(
+        "https://www.facebook.com/checkpoint/",
+        SiteFamily.MESSENGER,
+        allowMessengerFacebookLogin = true,
+      )
+    )
+    // Facebook Feed / Reels / Watch remain blocked even before login
+    assertFalse(
+      DomainPolicy.isUrlAllowed(
+        "https://www.facebook.com/",
+        SiteFamily.MESSENGER,
+        allowMessengerFacebookLogin = true,
+      )
+    )
+    assertFalse(
+      DomainPolicy.isUrlAllowed(
+        "https://www.facebook.com/reel/12345",
+        SiteFamily.MESSENGER,
+        allowMessengerFacebookLogin = true,
+      )
+    )
+
+    // After Messenger login: ALL facebook.com URLs (even /login) are strictly blocked
+    assertFalse(
+      DomainPolicy.isUrlAllowed(
+        "https://www.facebook.com/login/",
+        SiteFamily.MESSENGER,
+        allowMessengerFacebookLogin = false,
+      )
+    )
+    assertFalse(
+      DomainPolicy.isUrlAllowed(
+        "https://www.facebook.com/v18.0/dialog/oauth",
+        SiteFamily.MESSENGER,
+        allowMessengerFacebookLogin = false,
+      )
+    )
+    assertFalse(
+      DomainPolicy.isUrlAllowed(
+        "https://www.facebook.com/",
+        SiteFamily.MESSENGER,
+        allowMessengerFacebookLogin = false,
+      )
+    )
   }
 }

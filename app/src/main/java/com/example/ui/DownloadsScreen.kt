@@ -30,11 +30,12 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.InsertDriveFile
-import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -236,9 +237,16 @@ private fun DownloadGridCard(
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
           )
+        } else if (item.isVideo) {
+          Icon(
+            imageVector = Icons.Rounded.PlayCircle,
+            contentDescription = item.fileName,
+            tint = EmeraldPrimary,
+            modifier = Modifier.size(38.dp),
+          )
         } else {
           Icon(
-            imageVector = Icons.Rounded.InsertDriveFile,
+            imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
             contentDescription = item.fileName,
             tint = CyanMail,
             modifier = Modifier.size(34.dp),
@@ -352,7 +360,7 @@ private fun ImagePreviewOverlay(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         PreviewActionButton(
-          icon = Icons.Rounded.OpenInNew,
+          icon = Icons.AutoMirrored.Rounded.OpenInNew,
           label = "Gallery",
           tint = EmeraldPrimary,
           onClick = onOpenGallery,

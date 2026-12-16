@@ -5,10 +5,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -27,12 +26,19 @@ import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.example.model.ProfileTabState
+import com.example.model.SiteFamily
 import com.example.model.WorkspaceConfig
 import com.example.model.WorkspaceProfile
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 class ProfileWebViewPool(
@@ -41,7 +47,6 @@ class ProfileWebViewPool(
   private val ensureStoragePermission: (() -> Unit) -> Unit,
   private val onBlockedUrl: (String) -> Unit,
   private val onFileChooserRequested: (ValueCallback<Array<Uri>>, Array<String>, Boolean) -> Unit,
-  private val onImageDownloadPrompt: (imageUrl: String, profile: WorkspaceProfile) -> Unit,
 ) {
   val containerView: WorkspaceHostLayout = WorkspaceHostLayout(context)
 
@@ -75,6 +80,22 @@ class ProfileWebViewPool(
 
   private val lastRendererCrashAtMs = mutableMapOf<Int, Long>()
   private var activePopupWebView: WebView? = null
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+  private data class PendingBlobRequest(
+    val suggestedFileName: String?,
+    val mimeType: String?,
+    val sourceName: String,
+  )
+
+  private data class CachedBlobPayload(
+    val dataUrl: String,
+    val mimeType: String?,
+    val createdAtMs: Long,
+  )
+
+  private val pendingBlobRequests = ConcurrentHashMap<String, PendingBlobRequest>()
+  private val cachedBlobPayloads = ConcurrentHashMap<String, CachedBlobPayload>()
 
   fun selectHome() {
     closePopup()
@@ -152,7 +173,7 @@ class ProfileWebViewPool(
     val targetUrl = initialUrlOverride?.takeIf { it.isNotBlank() } ?: profile.homeUrl
     bindProfileAndCookies(webView, profile.id)
     configureSettings(webView.settings, desktopMode = desktopMode)
-    attachDownloadHandlers(webView, profile)
+    attachDownloadHandlers(webView, profile, isPopup = false)
     webView.webViewClient = createWebViewClient(profile, isPopup = false)
     webView.webChromeClient = createWebChromeClient(profile)
 
@@ -208,13 +229,25 @@ class ProfileWebViewPool(
   }
 
   @SuppressLint("JavascriptInterface")
-  private fun attachDownloadHandlers(webView: WebView, profile: WorkspaceProfile) {
+  private fun attachDownloadHandlers(
+    webView: WebView,
+    profile: WorkspaceProfile,
+    isPopup: Boolean,
+  ) {
     webView.addJavascriptInterface(
       BlobDownloadBridge(profile.fullName),
       DOWNLOAD_BRIDGE_NAME,
     )
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+      runCatching {
+        WebViewCompat.addDocumentStartJavaScript(webView, BLOB_HOOK_SCRIPT, setOf("*"))
+      }.onFailure { err ->
+        Log.w(TAG, "addDocumentStartJavaScript failed", err)
+      }
+    }
     webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
       if (!url.isNullOrBlank()) {
+        Log.d(TAG, "onDownloadStart profile=${profile.id} isPopup=$isPopup mime=$mimetype disp=$contentDisposition url=${url.take(120)}")
         val suggestedName = URLUtil.guessFileName(url, contentDisposition, mimetype)
         startDownload(
           webView = webView,
@@ -224,55 +257,17 @@ class ProfileWebViewPool(
           contentDisposition = contentDisposition,
           mimeType = mimetype,
           suggestedFileName = suggestedName,
-          forceImageIfUnknown = false,
         )
-      }
-    }
-    webView.setOnLongClickListener { view ->
-      val wv = view as? WebView ?: return@setOnLongClickListener false
-      val hit = wv.hitTestResult
-      when (hit.type) {
-        WebView.HitTestResult.IMAGE_TYPE -> {
-          val imgUrl = hit.extra
-          if (!imgUrl.isNullOrBlank()) {
-            onImageDownloadPrompt(imgUrl, profile)
-            true
-          } else {
-            false
-          }
+        if (isPopup) {
+          webView.post { closePopup() }
         }
-        WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
-          val fallbackUrl = hit.extra
-          val handler =
-            Handler(Looper.getMainLooper()) { msg ->
-              val srcUrl =
-                msg.data.getString("src")?.takeIf { it.isNotBlank() } ?: fallbackUrl
-              if (!srcUrl.isNullOrBlank()) {
-                onImageDownloadPrompt(srcUrl, profile)
-              }
-              true
-            }
-          wv.requestFocusNodeHref(handler.obtainMessage())
-          true
-        }
-        else -> false
       }
     }
   }
 
-  fun downloadImageFromPrompt(imageUrl: String, profileIndex: Int) {
-    val profile = profiles.getOrNull(profileIndex) ?: return
-    val webView = activePopupWebView ?: webViews[profileIndex] ?: return
-    startDownload(
-      webView = webView,
-      profile = profile,
-      url = imageUrl,
-      userAgent = webView.settings.userAgentString,
-      contentDisposition = null,
-      mimeType = null,
-      suggestedFileName = null,
-      forceImageIfUnknown = true,
-    )
+  private fun injectBlobCacheHook(webView: WebView?) {
+    webView ?: return
+    webView.evaluateJavascript(BLOB_HOOK_SCRIPT, null)
   }
 
   private fun startDownload(
@@ -283,7 +278,6 @@ class ProfileWebViewPool(
     contentDisposition: String?,
     mimeType: String?,
     suggestedFileName: String?,
-    forceImageIfUnknown: Boolean,
   ) {
     ensureStoragePermission {
       when {
@@ -293,36 +287,77 @@ class ProfileWebViewPool(
             suggestedFileName = suggestedFileName,
             hintMimeType = mimeType,
             sourceName = profile.fullName,
-            forceImageIfUnknown = forceImageIfUnknown,
           )
         }
         url.startsWith("blob:", ignoreCase = true) -> {
+          val cachedPayload = cachedBlobPayloads.remove(url)
+          if (cachedPayload != null) {
+            Log.d(TAG, "Using cached blob payload url=${url.take(80)} mime=${cachedPayload.mimeType}")
+            downloadManager.saveDataUrl(
+              dataUrl = cachedPayload.dataUrl,
+              suggestedFileName = suggestedFileName,
+              hintMimeType = mimeType ?: cachedPayload.mimeType,
+              sourceName = profile.fullName,
+            )
+            return@ensureStoragePermission
+          }
+
+          if (url.startsWith("blob:null/", ignoreCase = true)) {
+            pendingBlobRequests[url] =
+              PendingBlobRequest(
+                suggestedFileName = suggestedFileName,
+                mimeType = mimeType,
+                sourceName = profile.fullName,
+              )
+            scope.launch {
+              delay(4_000L)
+              if (pendingBlobRequests.remove(url) != null) {
+                Log.w(TAG, "Timed out waiting for isolated iframe blob: $url")
+                downloadManager.reportError("Unable to read isolated blob download")
+              }
+            }
+            return@ensureStoragePermission
+          }
+
           val safeUrlJson = JSONObject.quote(url)
           val safeNameJson = JSONObject.quote(suggestedFileName ?: "")
           val safeMimeJson = JSONObject.quote(mimeType ?: "")
-          val forceFlag = if (forceImageIfUnknown) "true" else "false"
           val js =
             """
             (function() {
+              function handleBlob(blob) {
+                var reader = new FileReader();
+                reader.onloadend = function() {
+                  if (typeof reader.result === 'string') {
+                    window.$DOWNLOAD_BRIDGE_NAME.onBlobResolved(
+                      reader.result,
+                      $safeNameJson,
+                      blob.type || $safeMimeJson
+                    );
+                  } else {
+                    window.$DOWNLOAD_BRIDGE_NAME.onBlobError('Empty FileReader result');
+                  }
+                };
+                reader.onerror = function() {
+                  window.$DOWNLOAD_BRIDGE_NAME.onBlobError('FileReader failed');
+                };
+                reader.readAsDataURL(blob);
+              }
               try {
+                var cached = window.__workspaceBlobCache && window.__workspaceBlobCache[$safeUrlJson];
+                if (cached) {
+                  handleBlob(cached);
+                  return;
+                }
                 fetch($safeUrlJson)
                   .then(function(res) { return res.blob(); })
-                  .then(function(blob) {
-                    var reader = new FileReader();
-                    reader.onloadend = function() {
-                      if (typeof reader.result === 'string') {
-                        window.$DOWNLOAD_BRIDGE_NAME.onBlobResolved(
-                          reader.result,
-                          $safeNameJson,
-                          blob.type || $safeMimeJson,
-                          $forceFlag
-                        );
-                      }
-                    };
-                    reader.readAsDataURL(blob);
-                  })
-                  .catch(function() {});
-              } catch (e) {}
+                  .then(handleBlob)
+                  .catch(function(err) {
+                    window.$DOWNLOAD_BRIDGE_NAME.onBlobError(String(err || 'Blob fetch failed'));
+                  });
+              } catch (e) {
+                window.$DOWNLOAD_BRIDGE_NAME.onBlobError(String(e || 'Blob exception'));
+              }
             })();
             """.trimIndent()
           webView.post { webView.evaluateJavascript(js, null) }
@@ -339,7 +374,6 @@ class ProfileWebViewPool(
             contentDisposition = contentDisposition,
             mimeType = mimeType,
             sourceName = profile.fullName,
-            forceImageIfUnknown = forceImageIfUnknown,
           )
         }
       }
@@ -348,25 +382,153 @@ class ProfileWebViewPool(
 
   private inner class BlobDownloadBridge(private val sourceName: String) {
     @JavascriptInterface
+    fun cacheResolvedBlob(
+      blobUrl: String?,
+      dataUrl: String?,
+      mimeType: String?,
+    ) {
+      if (
+        blobUrl.isNullOrBlank() ||
+          dataUrl.isNullOrBlank() ||
+          !dataUrl.startsWith("data:", ignoreCase = true)
+      ) {
+        return
+      }
+      Log.d(TAG, "cacheResolvedBlob source=$sourceName url=${blobUrl.take(80)} mime=$mimeType len=${dataUrl.length}")
+      val pending = pendingBlobRequests.remove(blobUrl)
+      if (pending != null) {
+        downloadManager.saveDataUrl(
+          dataUrl = dataUrl,
+          suggestedFileName = pending.suggestedFileName,
+          hintMimeType = pending.mimeType ?: mimeType?.takeIf { it.isNotBlank() },
+          sourceName = pending.sourceName,
+        )
+        return
+      }
+      val now = System.currentTimeMillis()
+      cachedBlobPayloads.entries.removeIf { now - it.value.createdAtMs > 60_000L }
+      cachedBlobPayloads[blobUrl] =
+        CachedBlobPayload(
+          dataUrl = dataUrl,
+          mimeType = mimeType?.takeIf { it.isNotBlank() },
+          createdAtMs = now,
+        )
+    }
+
+    @JavascriptInterface
     fun onBlobResolved(
       dataUrl: String?,
       suggestedFileName: String?,
       mimeType: String?,
-      forceImageIfUnknown: Boolean,
     ) {
       if (dataUrl.isNullOrBlank() || !dataUrl.startsWith("data:", ignoreCase = true)) return
+      Log.d(TAG, "onBlobResolved source=$sourceName name=$suggestedFileName mime=$mimeType len=${dataUrl.length}")
       downloadManager.saveDataUrl(
         dataUrl = dataUrl,
         suggestedFileName = suggestedFileName?.takeIf { it.isNotBlank() },
         hintMimeType = mimeType?.takeIf { it.isNotBlank() },
         sourceName = sourceName,
-        forceImageIfUnknown = forceImageIfUnknown,
       )
+    }
+
+    @JavascriptInterface
+    fun onBlobError(message: String?) {
+      Log.w(TAG, "onBlobError source=$sourceName msg=$message")
+      downloadManager.reportError(message ?: "Blob download failed")
     }
   }
 
   companion object {
+    private const val TAG = "WorkspaceDL"
     private const val DOWNLOAD_BRIDGE_NAME = "AndroidDownloadBridge"
+
+    private val BLOB_HOOK_SCRIPT =
+      """
+      (function() {
+        if (window.__workspaceBlobHooked) return;
+        window.__workspaceBlobHooked = true;
+        window.__workspaceBlobCache = window.__workspaceBlobCache || {};
+
+        function relayBlobData(blobUrl, dataUrl, mime) {
+          try {
+            if (window.$DOWNLOAD_BRIDGE_NAME && typeof window.$DOWNLOAD_BRIDGE_NAME.cacheResolvedBlob === 'function') {
+              window.$DOWNLOAD_BRIDGE_NAME.cacheResolvedBlob(blobUrl, dataUrl, mime || '');
+              return;
+            }
+          } catch (e) {}
+          try {
+            if (window.top && window.top !== window) {
+              window.top.postMessage({ __wsBlob: true, url: blobUrl, dataUrl: dataUrl, mime: mime || '' }, '*');
+            }
+          } catch (e) {}
+        }
+
+        function cacheBlobAsync(blobUrl, blob) {
+          try {
+            if (!blob || !(blob instanceof Blob) || blob.size > 50 * 1024 * 1024) return;
+            var reader = new FileReader();
+            reader.onloadend = function() {
+              if (typeof reader.result === 'string') {
+                relayBlobData(blobUrl, reader.result, blob.type || '');
+              }
+            };
+            reader.readAsDataURL(blob);
+          } catch (e) {}
+        }
+
+        if (window === window.top) {
+          window.addEventListener('message', function(ev) {
+            try {
+              var d = ev && ev.data;
+              if (d && d.__wsBlob && typeof d.url === 'string' && typeof d.dataUrl === 'string') {
+                relayBlobData(d.url, d.dataUrl, d.mime || '');
+              }
+            } catch (e) {}
+          });
+        }
+
+        var origCreate = URL.createObjectURL.bind(URL);
+        var origRevoke = URL.revokeObjectURL.bind(URL);
+        URL.createObjectURL = function(obj) {
+          var url = origCreate(obj);
+          try {
+            if (obj instanceof Blob) {
+              window.__workspaceBlobCache[url] = obj;
+              if (url && url.indexOf('blob:null/') === 0) {
+                cacheBlobAsync(url, obj);
+              }
+            }
+          } catch (e) {}
+          return url;
+        };
+
+        URL.revokeObjectURL = function(url) {
+          try {
+            setTimeout(function() {
+              try {
+                if (window.__workspaceBlobCache) {
+                  delete window.__workspaceBlobCache[url];
+                }
+                origRevoke(url);
+              } catch (e) {}
+            }, 30000);
+          } catch (e) {
+            origRevoke(url);
+          }
+        };
+
+        var origAnchorClick = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function() {
+          try {
+            var href = this.getAttribute('href') || this.href || '';
+            if (href && href.indexOf('blob:') === 0 && window.__workspaceBlobCache && window.__workspaceBlobCache[href]) {
+              cacheBlobAsync(href, window.__workspaceBlobCache[href]);
+            }
+          } catch (e) {}
+          return origAnchorClick.apply(this, arguments);
+        };
+      })();
+      """.trimIndent()
   }
 
   @SuppressLint("SetJavaScriptEnabled")
@@ -403,6 +565,80 @@ class ProfileWebViewPool(
       }
   }
 
+  private fun handleUnallowedMainFrameUrl(
+    view: WebView?,
+    targetUrl: String,
+    profile: WorkspaceProfile,
+    isPopup: Boolean,
+  ) {
+    if (profile.family == SiteFamily.GOOGLE_AI_MODE) {
+      onBlockedUrl(targetUrl)
+      if (isPopup) closePopup()
+      return
+    }
+
+    val isBlobOrSafeData =
+      targetUrl.startsWith("blob:", ignoreCase = true) ||
+        (targetUrl.startsWith("data:", ignoreCase = true) &&
+          !targetUrl.startsWith("data:text/html", ignoreCase = true))
+    if (isBlobOrSafeData) {
+      if (view != null) {
+        startDownload(
+          webView = view,
+          profile = profile,
+          url = targetUrl,
+          userAgent = view.settings.userAgentString,
+          contentDisposition = null,
+          mimeType = null,
+          suggestedFileName = null,
+        )
+      }
+      if (isPopup) closePopup()
+      return
+    }
+
+    if (
+      targetUrl.startsWith("http://", ignoreCase = true) ||
+        targetUrl.startsWith("https://", ignoreCase = true)
+    ) {
+      val cookieManager = cookieManagers[profile.id] ?: CookieManager.getInstance()
+      val userAgent = view?.settings?.userAgentString ?: cleanMobileUserAgent
+      val referer = view?.url
+      ensureStoragePermission {
+        downloadManager.probeAndDownloadOrBlock(
+          url = targetUrl,
+          userAgent = userAgent,
+          cookiesForUrl = { url -> runCatching { cookieManager.getCookie(url) }.getOrNull() },
+          referer = referer,
+          sourceName = profile.fullName,
+          onBlocked = onBlockedUrl,
+        )
+      }
+      if (isPopup) closePopup()
+      return
+    }
+
+    onBlockedUrl(targetUrl)
+    if (isPopup) closePopup()
+  }
+
+  private fun isUrlAllowedForProfile(url: String?, profile: WorkspaceProfile): Boolean {
+    val allowMessengerLogin =
+      if (profile.family == SiteFamily.MESSENGER) {
+        val cookieManager = cookieManagers[profile.id] ?: CookieManager.getInstance()
+        val messengerCookies =
+          runCatching { cookieManager.getCookie("https://www.messenger.com/") }.getOrNull()
+        !DomainPolicy.hasAuthenticatedMessengerCookie(messengerCookies)
+      } else {
+        false
+      }
+    return DomainPolicy.isUrlAllowed(
+      url = url,
+      siteFamily = profile.family,
+      allowMessengerFacebookLogin = allowMessengerLogin,
+    )
+  }
+
   private fun createWebViewClient(profile: WorkspaceProfile, isPopup: Boolean): WebViewClient {
     return object : WebViewClient() {
       override fun shouldOverrideUrlLoading(
@@ -412,25 +648,22 @@ class ProfileWebViewPool(
         val targetUrl = request?.url?.toString() ?: return true
         if (!request.isForMainFrame) return false
 
-        if (DomainPolicy.isUrlAllowed(targetUrl, profile.family)) {
+        if (isUrlAllowedForProfile(targetUrl, profile)) {
           return false
         }
 
-        onBlockedUrl(targetUrl)
-        if (isPopup) {
-          closePopup()
-        }
+        handleUnallowedMainFrameUrl(view, targetUrl, profile, isPopup)
         return true
       }
 
       override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
         super.onPageStarted(view, url, favicon)
-        if (url != null && !DomainPolicy.isUrlAllowed(url, profile.family)) {
+        if (url != null && !isUrlAllowedForProfile(url, profile)) {
           view?.stopLoading()
-          onBlockedUrl(url)
-          if (isPopup) closePopup()
+          handleUnallowedMainFrameUrl(view, url, profile, isPopup)
           return
         }
+        injectBlobCacheHook(view)
         if (!isPopup) {
           updateTabState(profile.index) { state ->
             state.copy(
@@ -446,7 +679,7 @@ class ProfileWebViewPool(
 
       override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
         super.doUpdateVisitedHistory(view, url, isReload)
-        if (url != null && !DomainPolicy.isUrlAllowed(url, profile.family)) {
+        if (url != null && !isUrlAllowedForProfile(url, profile)) {
           onBlockedUrl(url)
           if (isPopup) {
             closePopup()
@@ -460,6 +693,7 @@ class ProfileWebViewPool(
 
       override fun onPageFinished(view: WebView?, url: String?) {
         super.onPageFinished(view, url)
+        injectBlobCacheHook(view)
         if (!isPopup) {
           updateTabState(profile.index) { state ->
             state.copy(
@@ -559,8 +793,8 @@ class ProfileWebViewPool(
         resultMsg: Message?,
       ): Boolean {
         val candidateUrl = view?.hitTestResult?.extra
-        if (candidateUrl != null && !DomainPolicy.isUrlAllowed(candidateUrl, profile.family)) {
-          onBlockedUrl(candidateUrl)
+        if (candidateUrl != null && !isUrlAllowedForProfile(candidateUrl, profile)) {
+          handleUnallowedMainFrameUrl(view, candidateUrl, profile, isPopup = false)
           return false
         }
 
@@ -574,7 +808,7 @@ class ProfileWebViewPool(
           }
         bindProfileAndCookies(popup, profile.id)
         configureSettings(popup.settings, desktopMode = isDesktop)
-        attachDownloadHandlers(popup, profile)
+        attachDownloadHandlers(popup, profile, isPopup = true)
         popup.webViewClient = createWebViewClient(profile, isPopup = true)
         popup.webChromeClient =
           object : WebChromeClient() {

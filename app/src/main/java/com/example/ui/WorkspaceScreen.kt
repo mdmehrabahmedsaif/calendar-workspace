@@ -23,14 +23,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -56,7 +54,6 @@ import com.example.browser.WorkspaceDownloadManager
 import com.example.model.ProfileTabState
 import com.example.model.SiteFamily
 import com.example.model.WorkspaceConfig
-import com.example.model.WorkspaceProfile
 import com.example.security.ScheduleAccessStatus
 import com.example.security.SiteScheduleManager
 import com.example.ui.theme.EmeraldPrimary
@@ -79,9 +76,6 @@ fun WorkspaceScreen(
   onClearBlockedUrl: () -> Unit,
   downloadStatusEvent: String?,
   onClearDownloadStatus: () -> Unit,
-  pendingImagePrompt: Pair<String, WorkspaceProfile>?,
-  onDismissImagePrompt: () -> Unit,
-  onConfirmImageDownload: (String, WorkspaceProfile) -> Unit,
   onMinimizeRequested: () -> Unit,
   onExitRequested: () -> Unit,
 ) {
@@ -421,28 +415,6 @@ fun WorkspaceScreen(
               }
             },
           )
-        },
-      )
-    }
-
-    if (pendingImagePrompt != null) {
-      val (imageUrl, promptProfile) = pendingImagePrompt
-      AlertDialog(
-        onDismissRequest = onDismissImagePrompt,
-        containerColor = TerminalSurfaceElevated,
-        titleContentColor = SlateTextPrimary,
-        textContentColor = SlateTextSecondary,
-        title = { Text(text = "Download Image") },
-        text = { Text(text = "Save this image from ${promptProfile.fullName} to Gallery & Downloads?") },
-        confirmButton = {
-          TextButton(onClick = { onConfirmImageDownload(imageUrl, promptProfile) }) {
-            Text(text = "Download", color = EmeraldPrimary, fontWeight = FontWeight.Bold)
-          }
-        },
-        dismissButton = {
-          TextButton(onClick = onDismissImagePrompt) {
-            Text(text = "Cancel", color = SlateTextSecondary)
-          }
         },
       )
     }

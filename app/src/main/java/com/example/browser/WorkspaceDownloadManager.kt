@@ -1,16 +1,22 @@
 package com.example.browser
 
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
+import android.util.Log
 import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
+import androidx.core.content.ContextCompat
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -20,6 +26,7 @@ import java.net.URL
 import java.net.URLDecoder
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,18 +50,177 @@ data class DownloadedItem(
 ) {
   val isImage: Boolean
     get() = mimeType.startsWith("image/", ignoreCase = true)
+
+  val isVideo: Boolean
+    get() = mimeType.startsWith("video/", ignoreCase = true)
 }
 
 class WorkspaceDownloadManager(
   private val context: Context,
   private val onStatusMessage: (String) -> Unit,
 ) {
+  private data class PendingSystemDownload(
+    val fileName: String,
+    val mimeType: String,
+    val sourceName: String,
+  )
+
+  private val appContext = context.applicationContext
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private val prefs =
-    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+  private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+  private val systemDownloadManager =
+    appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+  private val pendingDownloads = ConcurrentHashMap<Long, PendingSystemDownload>()
 
   private val _downloads = MutableStateFlow(loadSavedItems())
   val downloads: StateFlow<List<DownloadedItem>> = _downloads.asStateFlow()
+
+  private val downloadCompleteReceiver =
+    object : BroadcastReceiver() {
+      override fun onReceive(ctx: Context?, intent: Intent?) {
+        if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
+        val downloadId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+        if (downloadId < 0L) return
+        val pending = pendingDownloads.remove(downloadId) ?: return
+        handleSystemDownloadComplete(downloadId, pending)
+      }
+    }
+
+  init {
+    ContextCompat.registerReceiver(
+      appContext,
+      downloadCompleteReceiver,
+      IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+      ContextCompat.RECEIVER_EXPORTED,
+    )
+  }
+
+  fun destroy() {
+    runCatching { appContext.unregisterReceiver(downloadCompleteReceiver) }
+  }
+
+  fun reportError(message: String) {
+    scope.launch(Dispatchers.Main) {
+      onStatusMessage("Download failed: $message")
+    }
+  }
+
+  private data class ProbeResult(
+    val finalUrl: String,
+    val code: Int,
+    val contentType: String?,
+    val contentDisposition: String?,
+  )
+
+  fun probeAndDownloadOrBlock(
+    url: String,
+    userAgent: String,
+    cookiesForUrl: (String) -> String?,
+    referer: String?,
+    sourceName: String,
+    onBlocked: (String) -> Unit,
+  ) {
+    scope.launch {
+      var probe =
+        runCatching {
+            probeHttpHeaders(
+              initialUrl = url,
+              userAgent = userAgent,
+              cookiesForUrl = cookiesForUrl,
+              referer = referer,
+              method = "HEAD",
+            )
+          }
+          .getOrNull()
+
+      if (probe == null || probe.code in setOf(400, 403, 405, 501)) {
+        probe =
+          runCatching {
+              probeHttpHeaders(
+                initialUrl = url,
+                userAgent = userAgent,
+                cookiesForUrl = cookiesForUrl,
+                referer = referer,
+                method = "GET",
+              )
+            }
+            .getOrNull()
+      }
+
+      if (
+        probe != null &&
+          probe.code in 200..299 &&
+          DomainPolicy.isDownloadableResponse(
+            contentDisposition = probe.contentDisposition,
+            contentType = probe.contentType,
+            url = probe.finalUrl,
+          )
+      ) {
+        withContext(Dispatchers.Main) {
+          downloadHttpUrl(
+            url = probe.finalUrl,
+            userAgent = userAgent,
+            cookies = cookiesForUrl(probe.finalUrl),
+            referer = referer,
+            contentDisposition = probe.contentDisposition,
+            mimeType = probe.contentType,
+            sourceName = sourceName,
+          )
+        }
+      } else {
+        withContext(Dispatchers.Main) { onBlocked(url) }
+      }
+    }
+  }
+
+  private fun probeHttpHeaders(
+    initialUrl: String,
+    userAgent: String,
+    cookiesForUrl: (String) -> String?,
+    referer: String?,
+    method: String,
+  ): ProbeResult {
+    var currentUrl = initialUrl
+    var redirects = 0
+    while (redirects < 6) {
+      val conn =
+        (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+          requestMethod = method
+          instanceFollowRedirects = false
+          connectTimeout = 10_000
+          readTimeout = 10_000
+          setRequestProperty("User-Agent", userAgent)
+          val cookies = cookiesForUrl(currentUrl)
+          if (!cookies.isNullOrBlank()) {
+            setRequestProperty("Cookie", cookies)
+          }
+          if (!referer.isNullOrBlank()) {
+            setRequestProperty("Referer", referer)
+          }
+        }
+      try {
+        val code = conn.responseCode
+        if (code in 300..399) {
+          val location = conn.getHeaderField("Location")
+          if (location.isNullOrBlank()) {
+            return ProbeResult(currentUrl, code, conn.contentType, conn.getHeaderField("Content-Disposition"))
+          }
+          currentUrl = URL(URL(currentUrl), location).toString()
+          redirects++
+          continue
+        }
+        return ProbeResult(
+          finalUrl = currentUrl,
+          code = code,
+          contentType = conn.contentType,
+          contentDisposition = conn.getHeaderField("Content-Disposition"),
+        )
+      } finally {
+        conn.disconnect()
+      }
+    }
+    throw IllegalStateException("Too many redirects")
+  }
 
   fun downloadHttpUrl(
     url: String,
@@ -64,32 +230,137 @@ class WorkspaceDownloadManager(
     contentDisposition: String?,
     mimeType: String?,
     sourceName: String,
-    forceImageIfUnknown: Boolean = false,
   ) {
-    onStatusMessage("Downloading...")
-    scope.launch {
-      val result =
-        runCatching {
-          downloadAndSaveHttp(
-            initialUrl = url,
-            userAgent = userAgent,
-            cookies = cookies,
-            referer = referer,
-            contentDisposition = contentDisposition,
-            hintMimeType = mimeType,
+    val dm = systemDownloadManager
+    if (dm == null) {
+      onStatusMessage("Download manager unavailable")
+      return
+    }
+
+    val resolvedMime =
+      resolveMimeType(
+        url = url,
+        headerMime = null,
+        hintMime = mimeType,
+        forceImageIfUnknown = false,
+      )
+    val fileName =
+      resolveFileName(
+        url = url,
+        contentDisposition = contentDisposition,
+        mimeType = resolvedMime,
+        fallbackPrefix = if (resolvedMime.startsWith("image/")) "image" else "download",
+      )
+    val targetDirType =
+      when {
+        resolvedMime.startsWith("image/", ignoreCase = true) -> Environment.DIRECTORY_PICTURES
+        resolvedMime.startsWith("video/", ignoreCase = true) -> Environment.DIRECTORY_MOVIES
+        else -> Environment.DIRECTORY_DOWNLOADS
+      }
+
+    runCatching {
+        val request =
+          DownloadManager.Request(Uri.parse(url)).apply {
+            setTitle(fileName)
+            setDescription("Downloading from $sourceName")
+            if (resolvedMime != "application/octet-stream") {
+              setMimeType(resolvedMime)
+            }
+            addRequestHeader("User-Agent", userAgent)
+            if (!cookies.isNullOrBlank()) {
+              addRequestHeader("Cookie", cookies)
+            }
+            if (!referer.isNullOrBlank()) {
+              addRequestHeader("Referer", referer)
+            }
+            setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            @Suppress("DEPRECATION")
+            allowScanningByMediaScanner()
+            setDestinationInExternalPublicDir(targetDirType, "Workspace/$fileName")
+          }
+        val id = dm.enqueue(request)
+        Log.d("WorkspaceDL", "DM enqueue id=$id file=$fileName mime=$resolvedMime dir=$targetDirType url=${url.take(120)}")
+        pendingDownloads[id] =
+          PendingSystemDownload(
+            fileName = fileName,
+            mimeType = resolvedMime,
             sourceName = sourceName,
-            forceImageIfUnknown = forceImageIfUnknown,
           )
+        onStatusMessage("Downloading $fileName...")
+      }
+      .onFailure { error ->
+        Log.e("WorkspaceDL", "DM enqueue failed", error)
+        onStatusMessage("Download failed: ${error.localizedMessage ?: "Invalid URL"}")
+      }
+  }
+
+  private fun handleSystemDownloadComplete(
+    downloadId: Long,
+    pending: PendingSystemDownload,
+  ) {
+    val dm = systemDownloadManager ?: return
+    scope.launch {
+      val query = DownloadManager.Query().setFilterById(downloadId)
+      dm.query(query)?.use { cursor ->
+        if (!cursor.moveToFirst()) return@use
+        val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
+        val status = if (statusIdx >= 0) cursor.getInt(statusIdx) else DownloadManager.STATUS_FAILED
+        val reasonIdx = cursor.getColumnIndex(DownloadManager.COLUMN_REASON)
+        val reason = if (reasonIdx >= 0) cursor.getInt(reasonIdx) else -1
+        Log.d("WorkspaceDL", "DM complete id=$downloadId status=$status reason=$reason file=${pending.fileName}")
+        if (status != DownloadManager.STATUS_SUCCESSFUL) {
+          withContext(Dispatchers.Main) { onStatusMessage("Download failed: ${pending.fileName} ($reason)") }
+          return@use
         }
-      result.onSuccess { item ->
-        addItem(item)
-        withContext(Dispatchers.Main) {
-          val target = if (item.isImage) "Gallery & Downloads" else "Downloads"
-          onStatusMessage("Saved to $target: ${item.fileName}")
-        }
-      }.onFailure { error ->
-        withContext(Dispatchers.Main) {
-          onStatusMessage("Download failed: ${error.localizedMessage ?: "Unknown error"}")
+
+        val mimeIdx = cursor.getColumnIndex(DownloadManager.COLUMN_MEDIA_TYPE)
+        val actualMime =
+          (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null)
+            ?.takeIf { it.isNotBlank() }
+            ?: pending.mimeType
+
+        val localUriIdx = cursor.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
+        val localUriStr = if (localUriIdx >= 0) cursor.getString(localUriIdx) else null
+        val localUri = localUriStr?.let { runCatching { Uri.parse(it) }.getOrNull() }
+
+        val finalUri: Uri? =
+          when {
+            localUri != null && localUri.scheme == ContentResolver.SCHEME_FILE -> {
+              val path = localUri.path
+              if (!path.isNullOrBlank()) {
+                val scanned = CompletableDeferred<Uri?>()
+                MediaScannerConnection.scanFile(
+                  appContext,
+                  arrayOf(path),
+                  arrayOf(actualMime),
+                ) { _, uri ->
+                  scanned.complete(uri)
+                }
+                withTimeoutOrNull(3_000L) { scanned.await() }
+                  ?: dm.getUriForDownloadedFile(downloadId)
+                  ?: localUri
+              } else {
+                dm.getUriForDownloadedFile(downloadId) ?: localUri
+              }
+            }
+            else -> dm.getUriForDownloadedFile(downloadId) ?: localUri
+          }
+
+        if (finalUri != null) {
+          val item =
+            DownloadedItem(
+              id = UUID.randomUUID().toString(),
+              uriString = finalUri.toString(),
+              fileName = pending.fileName,
+              mimeType = actualMime,
+              sourceName = pending.sourceName,
+              createdAtMs = System.currentTimeMillis(),
+            )
+          addItem(item)
+          withContext(Dispatchers.Main) {
+            val target = if (item.isImage) "Gallery & Downloads" else "Downloads"
+            onStatusMessage("Saved to $target: ${item.fileName}")
+          }
         }
       }
     }
@@ -100,7 +371,6 @@ class WorkspaceDownloadManager(
     suggestedFileName: String?,
     hintMimeType: String?,
     sourceName: String,
-    forceImageIfUnknown: Boolean = false,
   ) {
     scope.launch {
       val result =
@@ -110,7 +380,6 @@ class WorkspaceDownloadManager(
             suggestedFileName = suggestedFileName,
             hintMimeType = hintMimeType,
             sourceName = sourceName,
-            forceImageIfUnknown = forceImageIfUnknown,
           )
         }
       result.onSuccess { item ->
@@ -130,7 +399,7 @@ class WorkspaceDownloadManager(
   fun refreshAndPruneMissing() {
     scope.launch {
       val current = _downloads.value
-      val resolver = context.contentResolver
+      val resolver = appContext.contentResolver
       val valid =
         current.filter { item ->
           val uri = runCatching { Uri.parse(item.uriString) }.getOrNull() ?: return@filter false
@@ -156,7 +425,7 @@ class WorkspaceDownloadManager(
         if (uri.scheme == ContentResolver.SCHEME_FILE) {
           uri.path?.let { File(it).delete() }
         } else {
-          context.contentResolver.delete(uri, null, null)
+          appContext.contentResolver.delete(uri, null, null)
         }
       }
       val updated = _downloads.value.filterNot { it.id == item.id }
@@ -165,91 +434,11 @@ class WorkspaceDownloadManager(
     }
   }
 
-  private suspend fun downloadAndSaveHttp(
-    initialUrl: String,
-    userAgent: String,
-    cookies: String?,
-    referer: String?,
-    contentDisposition: String?,
-    hintMimeType: String?,
-    sourceName: String,
-    forceImageIfUnknown: Boolean,
-  ): DownloadedItem {
-    var currentUrl = initialUrl
-    var connection: HttpURLConnection? = null
-    try {
-      var redirects = 0
-      while (redirects < 6) {
-        val conn =
-          (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = false
-            connectTimeout = 20_000
-            readTimeout = 30_000
-            setRequestProperty("User-Agent", userAgent)
-            if (!cookies.isNullOrBlank()) {
-              setRequestProperty("Cookie", cookies)
-            }
-            if (!referer.isNullOrBlank()) {
-              setRequestProperty("Referer", referer)
-            }
-          }
-        val code = conn.responseCode
-        if (code in 300..399) {
-          val location = conn.getHeaderField("Location")
-          conn.disconnect()
-          if (location.isNullOrBlank()) {
-            throw IllegalStateException("Redirect without location")
-          }
-          currentUrl = URL(URL(currentUrl), location).toString()
-          redirects++
-          continue
-        }
-        connection = conn
-        break
-      }
-
-      val activeConn = connection ?: throw IllegalStateException("Too many redirects")
-      if (activeConn.responseCode !in 200..299) {
-        throw IllegalStateException("HTTP ${activeConn.responseCode}")
-      }
-
-      val headerMime =
-        activeConn.contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
-      val headerDisp = activeConn.getHeaderField("Content-Disposition") ?: contentDisposition
-      val resolvedMime =
-        resolveMimeType(
-          url = currentUrl,
-          headerMime = headerMime,
-          hintMime = hintMimeType,
-          forceImageIfUnknown = forceImageIfUnknown,
-        )
-      val fileName =
-        resolveFileName(
-          url = currentUrl,
-          contentDisposition = headerDisp,
-          mimeType = resolvedMime,
-          fallbackPrefix = if (resolvedMime.startsWith("image/")) "image" else "download",
-        )
-
-      return activeConn.inputStream.use { input ->
-        saveStreamToMediaStore(
-          inputStream = input,
-          fileName = fileName,
-          mimeType = resolvedMime,
-          sourceName = sourceName,
-        )
-      }
-    } finally {
-      connection?.disconnect()
-    }
-  }
-
   private suspend fun saveParsedDataUrl(
     dataUrl: String,
     suggestedFileName: String?,
     hintMimeType: String?,
     sourceName: String,
-    forceImageIfUnknown: Boolean,
   ): DownloadedItem {
     val commaIdx = dataUrl.indexOf(',')
     if (commaIdx <= 0 || !dataUrl.startsWith("data:", ignoreCase = true)) {
@@ -264,7 +453,7 @@ class WorkspaceDownloadManager(
         url = suggestedFileName ?: "",
         headerMime = rawMime.ifBlank { null },
         hintMime = hintMimeType,
-        forceImageIfUnknown = forceImageIfUnknown,
+        forceImageIfUnknown = false,
       )
     val bytes =
       if (isBase64) {
@@ -323,7 +512,7 @@ class WorkspaceDownloadManager(
             put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
           }
-        val resolver = context.contentResolver
+        val resolver = appContext.contentResolver
         val itemUri =
           resolver.insert(collection, values)
             ?: throw IllegalStateException("Unable to create MediaStore entry")
@@ -355,7 +544,7 @@ class WorkspaceDownloadManager(
         FileOutputStream(outFile).use { output -> inputStream.copyTo(output) }
         val scanned = CompletableDeferred<Uri?>()
         MediaScannerConnection.scanFile(
-          context.applicationContext,
+          appContext,
           arrayOf(outFile.absolutePath),
           arrayOf(mimeType),
         ) { _, uri ->

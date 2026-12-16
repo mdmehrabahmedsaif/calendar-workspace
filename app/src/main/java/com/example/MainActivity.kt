@@ -22,7 +22,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.example.browser.ProfileWebViewPool
 import com.example.browser.WorkspaceDownloadManager
 import com.example.model.SiteFamily
-import com.example.model.WorkspaceProfile
 import com.example.security.AppLockManager
 import com.example.security.SiteScheduleManager
 import com.example.ui.WorkspaceScreen
@@ -37,7 +36,6 @@ class MainActivity : ComponentActivity() {
   private var backgroundedAtElapsedMs: Long = 0L
   private var blockedUrlEvent by mutableStateOf<String?>(null)
   private var downloadStatusEvent by mutableStateOf<String?>(null)
-  private var pendingImagePrompt by mutableStateOf<Pair<String, WorkspaceProfile>?>(null)
   private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
   private var pendingStoragePermissionAction: (() -> Unit)? = null
 
@@ -101,9 +99,6 @@ class MainActivity : ComponentActivity() {
               .toTypedArray()
           filePickerLauncher.launch(mimeTypes)
         },
-        onImageDownloadPrompt = { imageUrl, profile ->
-          pendingImagePrompt = imageUrl to profile
-        },
       )
 
     lifecycle.addObserver(
@@ -139,12 +134,6 @@ class MainActivity : ComponentActivity() {
           onClearBlockedUrl = { blockedUrlEvent = null },
           downloadStatusEvent = downloadStatusEvent,
           onClearDownloadStatus = { downloadStatusEvent = null },
-          pendingImagePrompt = pendingImagePrompt,
-          onDismissImagePrompt = { pendingImagePrompt = null },
-          onConfirmImageDownload = { imageUrl, profile ->
-            pendingImagePrompt = null
-            webViewPool.downloadImageFromPrompt(imageUrl, profile.index)
-          },
           onMinimizeRequested = { moveTaskToBack(true) },
           onExitRequested = { finish() },
         )
@@ -160,6 +149,9 @@ class MainActivity : ComponentActivity() {
     }
     if (::webViewPool.isInitialized) {
       webViewPool.destroyAll()
+    }
+    if (::downloadManager.isInitialized) {
+      downloadManager.destroy()
     }
     super.onDestroy()
   }
