@@ -22,10 +22,14 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,11 +39,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import com.example.R
 import com.example.security.AppLockManager
+import com.example.security.BiometricAvailability
+import com.example.security.FingerprintLockManager
 import com.example.security.LockAttemptController
+import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.SlateTextPrimary
 import com.example.ui.theme.SlateTextSecondary
@@ -50,14 +63,52 @@ import com.example.ui.theme.TerminalSurfaceElevated
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LockScreen(
+  isFingerprintEnabled: Boolean = false,
+  biometricAvailability: BiometricAvailability = BiometricAvailability.UNAVAILABLE,
   onUnlocked: () -> Unit,
   onBackPressed: () -> Unit,
 ) {
   val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
   val lockController = remember { LockAttemptController(context.applicationContext) }
+  val promptTitle = stringResource(R.string.biometric_prompt_unlock_title)
+  val promptSubtitle = stringResource(R.string.biometric_prompt_unlock_subtitle)
+  val usePasscodeText = stringResource(R.string.biometric_prompt_use_passcode)
 
   var enteredDigits by remember { mutableStateOf("") }
   var attemptCountedForInput by remember { mutableStateOf(false) }
+  var autoPromptShown by remember { mutableStateOf(false) }
+
+  val showFingerprintButton =
+    isFingerprintEnabled && biometricAvailability == BiometricAvailability.AVAILABLE
+
+  fun triggerFingerprintPrompt() {
+    val activity = context as? FragmentActivity ?: return
+    if (!showFingerprintButton) return
+    FingerprintLockManager.authenticate(
+      activity = activity,
+      title = promptTitle,
+      subtitle = promptSubtitle,
+      negativeButtonText = usePasscodeText,
+      onSuccess = {
+        lockController.resetAttempts()
+        enteredDigits = ""
+        attemptCountedForInput = false
+        onUnlocked()
+      },
+    )
+  }
+
+  LaunchedEffect(showFingerprintButton, lifecycleOwner) {
+    if (showFingerprintButton && !autoPromptShown) {
+      lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+        if (!autoPromptShown) {
+          autoPromptShown = true
+          triggerFingerprintPrompt()
+        }
+      }
+    }
+  }
 
   BackHandler { onBackPressed() }
 
@@ -153,6 +204,20 @@ fun LockScreen(
             testTag = "lock_key_0",
             onClick = { appendDigit("0") },
           )
+
+          if (showFingerprintButton) {
+            KeypadActionButton(
+              testTag = "lock_key_fingerprint",
+              onClick = { triggerFingerprintPrompt() },
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Fingerprint,
+                contentDescription = "Unlock with fingerprint",
+                tint = EmeraldPrimary,
+                modifier = Modifier.size(30.dp),
+              )
+            }
+          }
         }
       }
     }

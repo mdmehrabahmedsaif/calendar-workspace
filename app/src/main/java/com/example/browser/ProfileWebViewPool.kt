@@ -12,6 +12,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -45,6 +46,7 @@ class ProfileWebViewPool(
   private val context: Context,
   private val downloadManager: WorkspaceDownloadManager,
   private val ensureStoragePermission: (() -> Unit) -> Unit,
+  private val ensureAudioPermission: (() -> Unit, () -> Unit) -> Unit,
   private val onBlockedUrl: (String) -> Unit,
   private val onFileChooserRequested: (ValueCallback<Array<Uri>>, Array<String>, Boolean) -> Unit,
 ) {
@@ -837,6 +839,24 @@ class ProfileWebViewPool(
           fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
         onFileChooserRequested(filePathCallback, acceptTypes, allowMultiple)
         return true
+      }
+
+      override fun onPermissionRequest(request: PermissionRequest?) {
+        if (request == null) return
+        val wantsAudio = request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+        if (!wantsAudio) {
+          runCatching { request.deny() }
+          return
+        }
+        ensureAudioPermission(
+          {
+            runCatching {
+                request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+              }
+              .onFailure { runCatching { request.deny() } }
+          },
+          { runCatching { request.deny() } },
+        )
       }
     }
   }

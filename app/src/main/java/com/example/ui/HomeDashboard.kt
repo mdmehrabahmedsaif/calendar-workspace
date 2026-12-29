@@ -26,12 +26,14 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,9 +69,11 @@ fun HomeDashboard(
   tgStatus: ScheduleAccessStatus,
   fbStatus: ScheduleAccessStatus,
   downloadsCount: Int = 0,
+  isFingerprintEnabled: Boolean = false,
   onSelectProfile: (Int) -> Unit,
   onCloseProfile: (Int) -> Unit,
   onOpenDownloads: () -> Unit = {},
+  onOpenSettings: () -> Unit = {},
 ) {
   Column(
     modifier = Modifier.fillMaxSize().background(ObsidianBg).padding(horizontal = 16.dp),
@@ -123,6 +127,13 @@ fun HomeDashboard(
 
     Spacer(modifier = Modifier.height(14.dp))
 
+    val sortedProfiles =
+      remember(tabStates) {
+        val (openProfiles, closedProfiles) =
+          WorkspaceConfig.PROFILES.partition { tabStates[it.index]?.isInitialized == true }
+        openProfiles + closedProfiles
+      }
+
     LazyVerticalGrid(
       columns = GridCells.Adaptive(minSize = 108.dp),
       contentPadding = PaddingValues(bottom = 16.dp),
@@ -130,7 +141,7 @@ fun HomeDashboard(
       verticalArrangement = Arrangement.spacedBy(10.dp),
       modifier = Modifier.fillMaxSize().testTag("home_grid"),
     ) {
-      items(WorkspaceConfig.PROFILES, key = { it.index }) { profile ->
+      items(sortedProfiles, key = { it.index }) { profile ->
         val isOpen = tabStates[profile.index]?.isInitialized == true
         val scheduleStatus =
           when (profile.family) {
@@ -154,6 +165,82 @@ fun HomeDashboard(
           onClick = onOpenDownloads,
         )
       }
+
+      item(key = "settings_card") {
+        HomeSettingsCard(
+          isFingerprintEnabled = isFingerprintEnabled,
+          onClick = onOpenSettings,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun HomeSettingsCard(
+  isFingerprintEnabled: Boolean,
+  onClick: () -> Unit,
+) {
+  Surface(
+    color = TerminalSurface,
+    shape = RoundedCornerShape(14.dp),
+    border =
+      BorderStroke(
+        1.dp,
+        if (isFingerprintEnabled) EmeraldPrimary.copy(alpha = 0.4f) else TerminalBorder,
+      ),
+    modifier =
+      Modifier.fillMaxWidth()
+        .minimumInteractiveComponentSize()
+        .clip(RoundedCornerShape(14.dp))
+        .clickable(onClick = onClick)
+        .testTag("home_card_settings"),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Surface(
+          color = CyanMail.copy(alpha = 0.16f),
+          shape = RoundedCornerShape(8.dp),
+        ) {
+          Box(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Settings,
+              contentDescription = "Settings",
+              tint = CyanMail,
+              modifier = Modifier.size(16.dp),
+            )
+          }
+        }
+      }
+
+      Spacer(modifier = Modifier.height(10.dp))
+
+      Text(
+        text = "Settings",
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = SlateTextPrimary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+
+      Spacer(modifier = Modifier.height(4.dp))
+
+      Text(
+        text = if (isFingerprintEnabled) "Fingerprint On" else "Fingerprint Off",
+        fontSize = 11.sp,
+        color = if (isFingerprintEnabled) EmeraldPrimary else SlateTextMuted,
+        maxLines = 1,
+      )
     }
   }
 }

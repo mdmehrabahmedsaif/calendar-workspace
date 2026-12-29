@@ -10,4 +10,14 @@
     <string name="lock_subtitle">Protected Workspace</string>
     <string name="home_header_title">Workspace</string>
     <string name="home_header_subtitle">Tap any site to open • Active tabs stay live</string>
+    <string name="settings_title">Settings</string>
+    <string name="settings_subtitle">Security &amp; preferences</string>
+    <string name="settings_fingerprint_title">Fingerprint Lock</string>
+    <string name="settings_fingerprint_desc">Unlock the app with your fingerprint alongside your passcode</string>
+    <string name="biometric_prompt_unlock_title">Unlock App</string>
+    <string name="biometric_prompt_unlock_subtitle">Verify your fingerprint to continue</string>
+    <string name="biometric_prompt_enable_title">Enable Fingerprint Lock</string>
+    <string name="biometric_prompt_enable_subtitle">Confirm your fingerprint to turn on fingerprint lock</string>
+    <string name="biometric_prompt_use_passcode">Use Passcode</string>
+    <string name="biometric_prompt_cancel">Cancel</string>
 </resources>

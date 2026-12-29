@@ -54,6 +54,7 @@ import com.example.browser.WorkspaceDownloadManager
 import com.example.model.ProfileTabState
 import com.example.model.SiteFamily
 import com.example.model.WorkspaceConfig
+import com.example.security.BiometricAvailability
 import com.example.security.ScheduleAccessStatus
 import com.example.security.SiteScheduleManager
 import com.example.ui.theme.EmeraldPrimary
@@ -71,6 +72,10 @@ fun WorkspaceScreen(
   scheduleManager: SiteScheduleManager,
   downloadManager: WorkspaceDownloadManager,
   isUnlocked: Boolean,
+  isFingerprintEnabled: Boolean = false,
+  biometricAvailability: BiometricAvailability = BiometricAvailability.UNAVAILABLE,
+  onFingerprintEnabledChanged: (Boolean) -> Unit = {},
+  onRefreshBiometricAvailability: () -> BiometricAvailability = { biometricAvailability },
   onUnlocked: () -> Unit,
   blockedUrlEvent: String?,
   onClearBlockedUrl: () -> Unit,
@@ -85,6 +90,7 @@ fun WorkspaceScreen(
   val openOrder by webViewPool.openOrder.collectAsStateWithLifecycle()
   val downloads by downloadManager.downloads.collectAsStateWithLifecycle()
   var showDownloads by remember { mutableStateOf(false) }
+  var showSettings by remember { mutableStateOf(false) }
 
   val tgProfile = WorkspaceConfig.PROFILES.first { it.family == SiteFamily.TELEGRAM }
   val fbProfile = WorkspaceConfig.PROFILES.first { it.family == SiteFamily.FACEBOOK }
@@ -117,6 +123,7 @@ fun WorkspaceScreen(
 
   fun selectTab(targetIndex: Int) {
     showDownloads = false
+    showSettings = false
     if (activeIndex == fbProfile.index && targetIndex != fbProfile.index) {
       scheduleManager.onLeaveSite(SiteFamily.FACEBOOK)
     }
@@ -192,6 +199,10 @@ fun WorkspaceScreen(
         showDownloads = false
         return@BackHandler
       }
+      if (activeIndex == WorkspaceConfig.HOME_INDEX && showSettings) {
+        showSettings = false
+        return@BackHandler
+      }
       if (activeIndex != WorkspaceConfig.HOME_INDEX) {
         selectTab(WorkspaceConfig.HOME_INDEX)
         return@BackHandler
@@ -242,15 +253,26 @@ fun WorkspaceScreen(
                   onBack = { showDownloads = false },
                   onDeleteItem = { item -> downloadManager.deleteItem(item) },
                 )
+              } else if (showSettings) {
+                LaunchedEffect(Unit) { onRefreshBiometricAvailability() }
+                SettingsScreen(
+                  isFingerprintEnabled = isFingerprintEnabled,
+                  biometricAvailability = biometricAvailability,
+                  onFingerprintEnabledChanged = onFingerprintEnabledChanged,
+                  onRefreshAvailability = onRefreshBiometricAvailability,
+                  onBack = { showSettings = false },
+                )
               } else {
                 HomeDashboard(
                   tabStates = tabStates,
                   tgStatus = tgStatus,
                   fbStatus = fbStatus,
                   downloadsCount = downloads.size,
+                  isFingerprintEnabled = isFingerprintEnabled,
                   onSelectProfile = { index -> selectTab(index) },
                   onCloseProfile = { index -> closeTab(index) },
                   onOpenDownloads = { showDownloads = true },
+                  onOpenSettings = { showSettings = true },
                 )
               }
             } else if (activeProfile != null) {
@@ -421,6 +443,8 @@ fun WorkspaceScreen(
 
     if (!isUnlocked) {
       LockScreen(
+        isFingerprintEnabled = isFingerprintEnabled,
+        biometricAvailability = biometricAvailability,
         onUnlocked = onUnlocked,
         onBackPressed = onMinimizeRequested,
       )
